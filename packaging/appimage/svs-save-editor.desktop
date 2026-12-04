@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SVS Save Editor
+Comment=Edit Summer Vacation Scramble saves and character cards
+Exec=SVS_Save_Editor
+Icon=svs_save_editor
+Terminal=false
+Categories=Utility;Game;
+StartupWMClass=SVS_Save_Editor
