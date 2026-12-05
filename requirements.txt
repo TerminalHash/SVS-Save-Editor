@@ -1,2 +1,3 @@
 PySide6>=6.5
 msgpack>=1.0
+UnityPy>=1.25

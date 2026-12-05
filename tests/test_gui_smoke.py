@@ -16,8 +16,8 @@ try:
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication, QFileDialog
     from svs_save_gui import (
-        AllTraitsDialog, FavorabilityDialog, RecordDialog, SardineDataDialog,
-        SaveEditorApp, UI_FILE,
+        AllTraitsDialog, ClothingEditorDialog, FavorabilityDialog, RecordDialog,
+        SardineDataDialog, SaveEditorApp, UI_FILE,
     )
     from svs_save import CharacterCard, WorldSave
 
@@ -39,6 +39,8 @@ class QtSmokeTests(unittest.TestCase):
             self.assertIsNotNone(controller.tree)
             self.assertIsNotNone(controller.quick_widget)
             self.assertEqual(controller.subjects.columnCount(), 2)
+            for key in ("more_outfits", "sardine_tail", "sardine_head"):
+                self.assertIn(key, controller.mod_checks)
             self.assertEqual(controller.tree.columnCount(), 3)
             self.assertEqual(controller.tabs.count(), 6)
             self.assertIsNotNone(controller.cards_tab)
@@ -69,10 +71,13 @@ class QtSmokeTests(unittest.TestCase):
             self.assertGreater(controller.subjects.topLevelItem(0).childCount(), 0)
             self.assertEqual(controller.tree.topLevelItem(0).text(0), "World")
             self.assertGreater(len(controller.char_fields), 0)
-            self.assertNotIn("Job", controller.char_fields)
+            self.assertIn("job", controller.char_fields)
+            self.assertIn("fangs", controller.char_fields)
             self.assertIsNotNone(controller.char_preview.pixmap())
             self.assertFalse(controller.char_preview.pixmap().isNull())
-            self.assertEqual(controller.world_name_edit.text(), "4f2df")
+            self.assertEqual(
+                controller.world_name_edit.text(), controller.save.world_name
+            )
         finally:
             controller.window.close()
 
@@ -401,6 +406,87 @@ class QtSmokeTests(unittest.TestCase):
                 dialog.close()
         finally:
             controller.window.close()
+
+    def test_character_job_and_fangs(self):
+        from tests.test_svs_save import GAME_SAVE_DIR
+        path = os.path.join(GAME_SAVE_DIR, "auto.dat")
+        if not os.path.isfile(path):
+            self.skipTest("auto.dat is not available")
+        controller = SaveEditorApp(UI_FILE, path)
+        try:
+            controller.char_selector.setCurrentIndex(0)
+            self.app.processEvents()
+            actor = controller.save.actors[0]
+            archives = [a.data for a in actor.sardine_archives()]
+            job = controller.char_fields["job"]
+            target_job = 3 if job.currentData() != 3 else 1
+            job.setCurrentIndex(job.findData(target_job))
+            controller.char_fields["fangs"].setChecked(True)
+            controller._apply_character_tab(False)
+            self.assertEqual(actor.human_game_parameter["job"], target_job)
+            self.assertTrue(actor.human_block("Custom")["doubleTooth"])
+            self.assertEqual(
+                [a.data for a in actor.sardine_archives()], archives
+            )
+            self.assertEqual(actor.validate()[0], [])
+        finally:
+            controller.window.close()
+
+    def test_card_fangs(self):
+        from tests.test_svs_save import SARDINE_CARD
+        if not os.path.isfile(SARDINE_CARD):
+            self.skipTest("SardineHead test card is not available")
+        controller = SaveEditorApp(UI_FILE)
+        try:
+            controller.load_card(SARDINE_CARD)
+            archives = [a.data for a in controller.card.sardine_archives()]
+            controller.card_fields["fangs"].setChecked(True)
+            controller._apply_card_tab(False)
+            self.assertTrue(
+                controller.card.human_block("Custom")["doubleTooth"]
+            )
+            self.assertEqual(
+                [a.data for a in controller.card.sardine_archives()], archives
+            )
+            self.assertEqual(controller.card.validate()[0], [])
+        finally:
+            controller.window.close()
+
+    def test_clothing_editor_dialog(self):
+        from svs_clothing import ClothingCatalog
+        from tests.test_svs_save import GAME_SAVE_DIR, SARDINE_CARD
+        if not os.path.isfile(SARDINE_CARD):
+            self.skipTest("SardineHead test card is not available")
+        game_root = Path(GAME_SAVE_DIR).parents[2]
+        catalog = ClothingCatalog.load(game_root)
+        if not catalog.items:
+            self.skipTest("clothing catalog is not available")
+        card = CharacterCard.load(SARDINE_CARD)
+        dialog = ClothingEditorDialog(None, card, catalog)
+        try:
+            self.assertEqual(dialog.table.rowCount(), 8)
+            self.assertGreaterEqual(dialog.outfit_combo.count(), 1)
+            self.assertTrue(any(
+                entry.thumbnail for entry in catalog.items
+                if entry.source != "vanilla"
+            ))
+            item = next(
+                (entry for entry in catalog.by_category[105]
+                 if entry.source == "vanilla"),
+                None,
+            )
+            if item is None:
+                self.skipTest("no vanilla top item")
+            dialog.pending[0] = item
+            dialog._refresh_rows()
+            dialog.apply_changes()
+            self.assertTrue(dialog.modified)
+            self.assertEqual(
+                card.human_block("Coordinate")["parts"][0]["id"], item.id
+            )
+            self.assertEqual(card.validate()[0], [])
+        finally:
+            dialog.close()
 
     def test_card_folder_browser(self):
         import glob

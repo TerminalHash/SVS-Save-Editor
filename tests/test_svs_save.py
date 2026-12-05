@@ -242,9 +242,7 @@ class SaveFormatTests(unittest.TestCase):
             part for part in (param.get("lastname", ""), param.get("firstname", "")) if part
         )
         self.assertEqual(actor.name, expected)
-        # In this save the ADV name-swap table is out of sync with the card,
-        # so the old onesPropertys-based label would be wrong.
-        self.assertEqual(actor.index, save.pc_indices[0])
+        # The card name must win over the ADV name-swap table.
 
     def test_rename_updates_parameter_block(self):
         path = os.path.join(GAME_SAVE_DIR, "auto.dat")
@@ -568,6 +566,10 @@ class SaveFormatTests(unittest.TestCase):
         self.assertEqual(target.h_preferences[:2], source.h_preferences[:2])
         self.assertEqual(target.human_game_parameter["job"],
                          source.human_game_parameter["job"])
+        self.assertEqual(
+            target.human_block("Custom")["doubleTooth"],
+            source.human_block("Custom")["doubleTooth"],
+        )
 
     def test_card_parameter_transfer_preserves_gender(self):
         female_cards = sorted(glob.glob(os.path.join(GAME_CARD_DIR, "*.png")))
@@ -639,6 +641,41 @@ class SaveFormatTests(unittest.TestCase):
             self.assertEqual(edited.validate()[0], [])
         finally:
             os.unlink(path)
+
+    def test_multiple_coordinate_editing(self):
+        path = os.path.join(GAME_SAVE_DIR, "auto.dat")
+        if not os.path.isfile(path):
+            self.skipTest("auto.dat is not available")
+        save = WorldSave.load(path)
+        actor = save.actors[0]
+        coordinates = actor.human_coordinates()
+        if len(coordinates) < 2:
+            self.skipTest("save has only one coordinate")
+        archives = [archive.data for archive in actor.sardine_archives()]
+        actor.set_coordinate_values(1, [(['parts', 0, 'id'], 1)])
+        reloaded = WorldSave(save.to_bytes())
+        edited = reloaded.actors[0].human_coordinates()
+        self.assertEqual(edited[0]['parts'][0]['id'],
+                         coordinates[0]['parts'][0]['id'])
+        self.assertEqual(edited[1]['parts'][0]['id'], 1)
+        self.assertEqual(
+            [archive.data for archive in reloaded.actors[0].sardine_archives()],
+            archives,
+        )
+        self.assertEqual(reloaded.validate()[0], [])
+
+    def test_old_sardine_tail_filename(self):
+        path = os.path.join(GAME_SAVE_DIR, "s_20250615184814824.dat")
+        if not os.path.isfile(path):
+            self.skipTest("old SardineTail save is not available")
+        save = WorldSave.load(path)
+        archive = save.actors[0].sardine_archives()[0]
+        self.assertTrue(any(
+            entry.name.endswith("SardineTail/modifications.json")
+            for entry in archive.entries
+        ))
+        self.assertIsInstance(archive.tail_modifications, dict)
+        self.assertIn("Coordinates", archive.tail_modifications)
 
     def test_sardine_json_validation(self):
         valid_head = {

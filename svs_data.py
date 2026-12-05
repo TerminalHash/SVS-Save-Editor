@@ -157,6 +157,21 @@ MOD_INFO: dict[str, dict] = {
             ],
         },
     },
+    "more_outfits": {
+        "label": "SVS MoreOutfits",
+        "note": "extra outfit coordinates",
+        "entries": {},
+    },
+    "sardine_tail": {
+        "label": "SVS SardineTail",
+        "note": "softmod clothing packages",
+        "entries": {},
+    },
+    "sardine_head": {
+        "label": "SVS SardineHead",
+        "note": "material and texture overrides",
+        "entries": {},
+    },
     "aa2_personality": {
         "label": "AA2 Personality Pack",
         "note": "personalities 200–229",

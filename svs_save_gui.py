@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import copy
 import datetime
 import glob
 import hashlib
@@ -74,6 +75,7 @@ from svs_data import (
     SEXUAL_TARGETS,
     TRAITS,
 )
+from svs_clothing import ClothingCatalog
 from svs_save import (
     ActorRecord,
     CharacterCard,
@@ -91,7 +93,7 @@ from svs_save import (
 )
 
 APP_TITLE = "SVS Save Editor — Summer Vacation Scramble"
-APP_VERSION = "0.7.1"
+APP_VERSION = "0.8.0"
 UNDO_LIMIT = 10
 _MISSING = object()
 
@@ -1495,7 +1497,8 @@ class SardineDataDialog(QDialog):
         )
         tail_name = next(
             (entry.name for entry in archive.entries
-             if entry.name.endswith("SardineTail/mods.json")),
+             if entry.name.endswith("SardineTail/mods.json")
+             or entry.name.endswith("SardineTail/modifications.json")),
             None,
         )
         for name, view, existing, default in (
@@ -1578,6 +1581,424 @@ class SardineDataDialog(QDialog):
         QMessageBox.information(
             self, "Archive exported", f"Wrote {len(archive.data):,} bytes."
         )
+
+
+class ClothingPickerDialog(QDialog):
+    """Pick one clothing item from the game or SardineTail catalog."""
+
+    def __init__(self, parent, title: str, items, current=None, sex=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(760, 640)
+        self.all_items = list(items)
+        self.sex = sex
+        self.items = [None]
+        self.selected = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("Filter…")
+        self.filter_edit.setClearButtonEnabled(True)
+        layout.addWidget(self.filter_edit)
+        self.list = QListWidget()
+        self.list.setViewMode(QListView.ViewMode.IconMode)
+        self.list.setIconSize(QSize(64, 64))
+        self.list.setGridSize(QSize(110, 112))
+        self.list.setResizeMode(QListView.ResizeMode.Adjust)
+        self.list.setMovement(QListView.Movement.Static)
+        self.list.setWrapping(True)
+        self.list.setWordWrap(True)
+        layout.addWidget(self.list, 1)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._rebuild(current)
+        self.filter_edit.textChanged.connect(self._filter)
+        self.list.itemDoubleClicked.connect(lambda _item: self.accept())
+
+    def _allowed(self, item) -> bool:
+        if item is None or self.sex is None:
+            return True
+        if item.sex is None or item.sex == 1:
+            return True
+        if self.sex == 1:
+            return item.sex == 3
+        if self.sex == 0:
+            return item.sex in (0, 2)
+        return False
+
+    def _rebuild(self, current=None):
+        selected = current
+        if self.list.currentItem() is not None:
+            index = self.list.currentItem().data(Qt.UserRole)
+            if isinstance(index, int) and 0 <= index < len(self.items):
+                selected = self.items[index]
+        self.items = [None] + [
+            item for item in self.all_items if self._allowed(item)
+        ]
+        self.list.clear()
+        for index, item in enumerate(self.items):
+            if item is None:
+                label = "(None)"
+                tooltip = "No clothing item"
+                pixmap = None
+            else:
+                label = item.name
+                if item.source == "vanilla":
+                    label += f" ({item.id})"
+                tooltip = f"{item.source}\n{label}"
+                pixmap = QPixmap()
+                if item.thumbnail and not pixmap.loadFromData(item.thumbnail):
+                    pixmap = QPixmap()
+            entry = QListWidgetItem(label)
+            entry.setToolTip(tooltip)
+            entry.setData(Qt.UserRole, index)
+            if pixmap is not None and not pixmap.isNull():
+                entry.setIcon(QIcon(pixmap))
+            self.list.addItem(entry)
+        target = 0
+        for index, item in enumerate(self.items):
+            if item is None and selected is None:
+                target = index
+                break
+            if item is not None and selected is not None \
+                    and item.id == selected.id \
+                    and item.source == selected.source \
+                    and item.mod_info == selected.mod_info:
+                target = index
+                break
+        if self.list.count():
+            self.list.setCurrentRow(target)
+        self._filter(self.filter_edit.text())
+
+    def _filter(self, text: str):
+        needle = text.strip().casefold()
+        for index in range(self.list.count()):
+            item = self.list.item(index)
+            item.setHidden(bool(needle) and needle not in item.text().casefold())
+
+    def accept(self):
+        current = self.list.currentItem()
+        if current is None or current.isHidden():
+            return
+        index = current.data(Qt.UserRole)
+        if isinstance(index, int) and 0 <= index < len(self.items):
+            self.selected = self.items[index]
+            super().accept()
+
+
+class ClothingEditorDialog(QDialog):
+    """Edit the eight Coordinate clothing slots on a save actor or card."""
+
+    SLOTS = (
+        ("top", "Top", 105),
+        ("bot", "Bottom", 106),
+        ("bra", "Bra", 107),
+        ("shorts", "Panties", 108),
+        ("gloves", "Gloves", 109),
+        ("panst", "Pantyhose", 110),
+        ("socks", "Socks", 111),
+        ("shoes", "Shoes", 112),
+    )
+
+    def __init__(self, parent, target, catalog, include_mods=True,
+                 include_extra_outfits=True):
+        super().__init__(parent)
+        self.target = target
+        self.catalog = catalog
+        self.include_mods = include_mods
+        self.include_extra_outfits = include_extra_outfits
+        self.modified = False
+        self._loading = False
+        self.pending: dict[int, object] = {}
+        self.setWindowTitle(f"Clothes — {target.name}")
+        self.resize(860, 680)
+        self.coordinates = target.human_coordinates()
+        if not include_extra_outfits:
+            self.coordinates = self.coordinates[:3]
+        if not self.coordinates:
+            QMessageBox.warning(
+                self, "No Coordinate data",
+                "This character has no editable Coordinate block.",
+            )
+            self.reject()
+            return
+        status = target.human_block("Status") or {}
+        self.outfit_index = int(status.get("coordinateType", 0))
+        if not 0 <= self.outfit_index < len(self.coordinates):
+            self.outfit_index = 0
+        self.parts = copy.deepcopy(
+            self.coordinates[self.outfit_index].get("parts") or []
+        )
+        if len(self.parts) < 8:
+            QMessageBox.warning(
+                self, "No Coordinate data",
+                "This outfit has no editable parts.",
+            )
+            self.reject()
+            return
+        self.tail_archive = next(
+            (archive for archive in target.sardine_archives()
+             if archive.tail_modifications is not None),
+            None,
+        )
+        self.tail_mods = copy.deepcopy(
+            (self.tail_archive.tail_modifications
+             if self.tail_archive else {}) or {}
+        )
+        self.coordinate_key = self._guess_coordinate_key(self.outfit_index)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+        note = QLabel(
+            "Choose clothing parts by name and thumbnail. SardineTail items "
+            "are written to the wardrobe mod data. Vanilla items remove the "
+            "modded override for that slot."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        outfit_row = QHBoxLayout()
+        outfit_row.addWidget(QLabel("Outfit:"))
+        self.outfit_combo = QComboBox()
+        for index in range(len(self.coordinates)):
+            self.outfit_combo.addItem(self._outfit_name(index), index)
+        self.outfit_combo.setCurrentIndex(self.outfit_index)
+        self.outfit_combo.currentIndexChanged.connect(self._outfit_changed)
+        outfit_row.addWidget(self.outfit_combo, 1)
+        layout.addLayout(outfit_row)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(
+            ["Slot", "Current", "Source", "Change"]
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.table.setSelectionMode(
+            QAbstractItemView.SelectionMode.NoSelection
+        )
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.table.setIconSize(QSize(48, 48))
+        self.table.setRowCount(len(self.SLOTS))
+        self.row_widgets = {}
+        for row, (slot, label, category) in enumerate(self.SLOTS):
+            self.table.setRowHeight(row, 58)
+            self.table.setItem(row, 0, QTableWidgetItem(label))
+            current = QTableWidgetItem()
+            self.table.setItem(row, 1, current)
+            source = QTableWidgetItem()
+            self.table.setItem(row, 2, source)
+            button = QPushButton("Change…")
+            button.clicked.connect(
+                lambda _checked=False, index=row: self.choose(index)
+            )
+            self.table.setCellWidget(row, 3, button)
+            self.row_widgets[row] = (current, source)
+        layout.addWidget(self.table, 1)
+        actions = QHBoxLayout()
+        actions.addStretch(1)
+        apply_button = QPushButton("Apply changes")
+        apply_button.clicked.connect(self.apply_changes)
+        actions.addWidget(apply_button)
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        actions.addWidget(close)
+        layout.addLayout(actions)
+        self._refresh_rows()
+
+    @staticmethod
+    def _outfit_name(index: int) -> str:
+        names = ["Casual", "Job", "Swimsuit"]
+        if index < len(names):
+            return names[index]
+        extra = [
+            "Weekend", "Night", "Lewd", "Costume", "Sports", "Bath",
+            "Camping", "Home", "Swimsuit 2", "Outfit 13", "Outfit 14",
+            "Outfit 15", "Outfit 16", "Outfit 17",
+        ]
+        offset = index - 3
+        return extra[offset] if 0 <= offset < len(extra) else f"Outfit {index}"
+
+    def _outfit_changed(self, index: int):
+        if self._loading or index == self.outfit_index or index < 0:
+            return
+        if self.pending:
+            answer = QMessageBox.question(
+                self, "Discard outfit changes",
+                "Discard unsaved changes for this outfit?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self._loading = True
+                try:
+                    self.outfit_combo.setCurrentIndex(self.outfit_index)
+                finally:
+                    self._loading = False
+                return
+        self.outfit_index = index
+        self.parts = copy.deepcopy(
+            self.coordinates[index].get("parts") or []
+        )
+        self.pending.clear()
+        self.coordinate_key = self._guess_coordinate_key(index)
+        self._refresh_rows()
+
+    def _guess_coordinate_key(self, fallback) -> str:
+        coordinates = self.tail_mods.get("Coordinates") or {}
+        for key, entry in coordinates.items():
+            clothes = (entry or {}).get("Clothes") or {}
+            for index, (slot, _label, _category) in enumerate(self.SLOTS):
+                part = (clothes.get(slot) or {}).get("Part")
+                if not isinstance(part, dict) or index >= len(self.parts):
+                    continue
+                current = self.parts[index].get("id")
+                if isinstance(current, int) and current >= 1000000000:
+                    return str(key)
+        numeric = [str(key) for key in coordinates if str(key).isdigit()]
+        if numeric:
+            return str(fallback if str(fallback) in numeric else numeric[0])
+        names = {0: "Plain", 1: "Job", 2: "Swimsuit"}
+        wanted = names.get(int(fallback or 0))
+        if wanted in coordinates:
+            return wanted
+        return str(next(iter(coordinates), fallback or 0))
+
+    @staticmethod
+    def _as_int(value, default: int = 0) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _tail_clothes(self, create: bool = False):
+        coordinates = self.tail_mods.setdefault(
+            "Coordinates", {}
+        ) if create else (self.tail_mods.get("Coordinates") or {})
+        entry = coordinates.setdefault(
+            self.coordinate_key, {}
+        ) if create else (coordinates.get(self.coordinate_key) or {})
+        clothes = entry.setdefault("Clothes", {}) if create else (
+            entry.get("Clothes") or {}
+        )
+        return clothes
+
+    def _mod_info(self, index: int):
+        slot = self.SLOTS[index][0]
+        clothes = self._tail_clothes()
+        part = (clothes.get(slot) or {}).get("Part")
+        return part if isinstance(part, dict) else None
+
+    def _current_item(self, index: int):
+        category = self.SLOTS[index][2]
+        item_id = self._as_int(self.parts[index].get("id"), 0)
+        if item_id >= 1000000000:
+            return self.catalog.find_mod(category, self._mod_info(index))
+        return self.catalog.find(category, item_id)
+
+    def _refresh_rows(self):
+        for row, (_slot, _label, category) in enumerate(self.SLOTS):
+            item = self.pending.get(row, self._current_item(row))
+            if item is None:
+                name = "None"
+                source = ""
+            else:
+                name = item.name
+                if item.source == "vanilla":
+                    name += f" ({item.id})"
+                source = item.source
+            current, source_item = self.row_widgets[row]
+            current.setText(name)
+            source_item.setText(source)
+            if item is not None and item.thumbnail:
+                pixmap = QPixmap()
+                current.setIcon(
+                    QIcon(pixmap) if pixmap.loadFromData(item.thumbnail)
+                    else QIcon()
+                )
+            else:
+                current.setIcon(QIcon())
+
+    def choose(self, index: int):
+        category = self.SLOTS[index][2]
+        items = self.catalog.by_category.get(category, [])
+        if not self.include_mods or self.tail_archive is None:
+            items = [item for item in items if item.source == "vanilla"]
+        picker = ClothingPickerDialog(
+            self, f"Choose {self.SLOTS[index][1]}",
+            items, self.pending.get(index, self._current_item(index)),
+            self.target.sex,
+        )
+        if picker.exec() == QDialog.DialogCode.Accepted:
+            self.pending[index] = picker.selected
+            self._refresh_rows()
+
+    def apply_changes(self):
+        if not self.pending:
+            self.reject()
+            return
+        updates = []
+        tail_changed = False
+        for index, item in self.pending.items():
+            category = self.SLOTS[index][2]
+            slot = self.SLOTS[index][0]
+            current_id = self._as_int(self.parts[index].get("id"), 0)
+            if item is None or item.source == "vanilla":
+                new_id = item.id if item is not None else 0
+                clothes = self._tail_clothes()
+                slot_data = clothes.get(slot)
+                if isinstance(slot_data, dict) and "Part" in slot_data:
+                    slot_data.pop("Part", None)
+                    slot_data.pop("Paints", None)
+                    slot_data.pop("Patterns", None)
+                    tail_changed = True
+            else:
+                if self.tail_archive is None:
+                    QMessageBox.warning(
+                        self, "SardineTail data missing",
+                        "This character has no SardineTail archive. "
+                        "Choose vanilla clothes or add a mod in game first.",
+                    )
+                    return
+                new_id = 0
+                clothes = self._tail_clothes(create=True)
+                slot_data = clothes.setdefault(slot, {})
+                slot_data["Part"] = dict(item.mod_info)
+                slot_data.pop("Paints", None)
+                slot_data.pop("Patterns", None)
+                tail_changed = True
+            updates.append((["parts", index, "id"], new_id))
+        try:
+            self.target.set_coordinate_values(self.outfit_index, updates)
+            if tail_changed and self.tail_archive is not None:
+                entry = next(
+                    (entry.name for entry in self.tail_archive.entries
+                     if entry.name.endswith("SardineTail/mods.json")
+                     or entry.name.endswith("SardineTail/modifications.json")),
+                    None,
+                )
+                if entry is not None:
+                    payload = json.dumps(
+                        self.tail_mods, indent=2, ensure_ascii=False
+                    ).encode("utf-8")
+                    new_zip = rebuild_zip_archive(
+                        self.tail_archive.data, {entry: payload}
+                    )
+                    self.target.replace_sardine_archive(
+                        self.tail_archive, new_zip
+                    )
+        except (SaveError, OSError, zipfile.BadZipFile) as exc:
+            QMessageBox.critical(self, "Could not update clothes", str(exc))
+            return
+        self.modified = True
+        self.accept()
 
 
 # ---------------------------------------------------------------------------
@@ -1672,6 +2093,7 @@ class SaveEditorApp:
         self.custom_entries: dict[str, list[dict]] = self._load_custom_entries()
         self._game_root_explicit = self._saved_game_root() is not None
         self.game_root = self._detect_game_root(None)
+        self._clothing_catalog = None
         self.mod_presence = self._scan_mods()
         self.auto_entries = self._load_mod_entry_manifests()
         self.enabled_mods = self._load_mod_toggles()
@@ -1829,6 +2251,8 @@ class SaveEditorApp:
         char_top.addWidget(self.char_pc_check)
         self.char_favor_button = QPushButton("Favour points…")
         char_top.addWidget(self.char_favor_button)
+        self.char_clothes_button = QPushButton("Clothes…")
+        char_top.addWidget(self.char_clothes_button)
         self.char_refresh_button = QPushButton("Refresh")
         char_top.addWidget(self.char_refresh_button)
         char_top.addStretch(1)
@@ -1913,6 +2337,9 @@ class SaveEditorApp:
         self.sardine_card_button = QPushButton("Sardine data…")
         self.sardine_card_button.setEnabled(False)
         card_tools.addWidget(self.sardine_card_button)
+        self.clothes_card_button = QPushButton("Clothes…")
+        self.clothes_card_button.setEnabled(False)
+        card_tools.addWidget(self.clothes_card_button)
         card_tools.addStretch(1)
         cards_layout.addLayout(card_tools)
         self.card_filter = QLineEdit()
@@ -2150,6 +2577,7 @@ class SaveEditorApp:
             self.copy_card_button.setEnabled(False)
             self.restore_card_button.setEnabled(False)
             self.sardine_card_button.setEnabled(False)
+            self.clothes_card_button.setEnabled(False)
             self.card_view_button.setEnabled(False)
             placeholder = QLabel(
                 "Open or drag a character card to edit its parameters. "
@@ -2283,8 +2711,10 @@ class SaveEditorApp:
         self.import_card_button.setEnabled(True)
         self.copy_card_button.setEnabled(True)
         self.sardine_card_button.setEnabled(True)
+        self.clothes_card_button.setEnabled(True)
         human = card.human_parameter
         game = card.human_game_parameter
+        custom = card.human_block("Custom") or {}
         traits = (game.get("individuality") or {}).get("answer") or []
         trait0 = int(traits[0]) if len(traits) > 0 and isinstance(traits[0], int) else -1
         trait1 = int(traits[1]) if len(traits) > 1 and isinstance(traits[1], int) else -1
@@ -2430,6 +2860,11 @@ class SaveEditorApp:
         )
         self.card_fields["isMaleVirgin"] = male_virgin_box
         other.addRow("", male_virgin_box)
+        fangs_box = QCheckBox("Fangs")
+        fangs_box.setChecked(bool(custom.get("doubleTooth", False)))
+        fangs_box.setEnabled(bool(custom))
+        self.card_fields["fangs"] = fangs_box
+        other.addRow("", fangs_box)
 
         def sync_male_virgin():
             is_male = self._card_sex_value == 0
@@ -2496,6 +2931,20 @@ class SaveEditorApp:
             field = self._spin(0, 99, int(params.get(key, 0)))
             self.char_fields[f"base.{key}"] = field
             stats.addRow(label, field)
+
+        info = self._group("Character")
+        game = actor.human_game_parameter
+        job = self._combo(
+            self._choices_for("job", JOBS), int(game.get("job", 0))
+        )
+        job.setEnabled(bool(actor.human_block("GameParameter_SV")))
+        self.char_fields["job"] = job
+        info.addRow("Job", job)
+        fangs = QCheckBox("Fangs")
+        custom = actor.human_block("Custom") or {}
+        fangs.setChecked(bool(custom.get("doubleTooth", False)))
+        self.char_fields["fangs"] = fangs
+        info.addRow("", fangs)
 
         memory = self._group("Record")
         for key, label in RECORD_FIELDS:
@@ -2944,6 +3393,12 @@ class SaveEditorApp:
                 for flag in ("isVirgin", "isMaleVirgin"):
                     game_updates.append(([flag], self.card_fields[flag].isChecked()))
                 card.set_human_block_values("GameParameter_SV", game_updates)
+            if card.human_block("Custom") and "fangs" in self.card_fields:
+                card.set_human_block_values(
+                    "Custom",
+                    [(["doubleTooth"],
+                      self.card_fields["fangs"].isChecked())],
+                )
         except (SaveError, ValueError) as exc:
             QMessageBox.warning(self.window, "Invalid character card data", str(exc))
             return
@@ -2973,6 +3428,17 @@ class SaveEditorApp:
                     )
                 elif key in ("isVirgin", "isMaleVirgin", "isAnalVirgin", "isMaleAnalVirgin"):
                     actor.msg_node.set_value(["charasGameParam", key], field.isChecked())
+            if "job" in self.char_fields and actor.human_block("GameParameter_SV"):
+                actor.set_human_block_values(
+                    "GameParameter_SV",
+                    [(["job"], int(self.char_fields["job"].currentData()))],
+                )
+            if "fangs" in self.char_fields and actor.human_block("Custom"):
+                actor.set_human_block_values(
+                    "Custom",
+                    [(["doubleTooth"],
+                      self.char_fields["fangs"].isChecked())],
+                )
         except (SaveError, ValueError) as exc:
             QMessageBox.warning(self.window, "Invalid character data", str(exc))
             return
@@ -3530,6 +3996,8 @@ class SaveEditorApp:
         self.char_favor_button.clicked.connect(
             lambda: self.open_favor_tab(self._char_actor_index)
         )
+        self.char_clothes_button.clicked.connect(self.show_character_clothes)
+        self.clothes_card_button.clicked.connect(self.show_card_clothes)
         self.mod_support_check.toggled.connect(self._toggle_mod_support)
         self.add_custom_button.clicked.connect(self._add_custom_entry)
         self.remove_custom_button.clicked.connect(self._remove_custom_entry)
@@ -3620,6 +4088,7 @@ class SaveEditorApp:
 
     def _set_game_root(self, root: Path):
         self.game_root = Path(root)
+        self._clothing_catalog = None
         self._game_root_explicit = True
         if self._ui_state_enabled():
             self.editor_settings.setValue("game_dir", str(self.game_root))
@@ -3752,6 +4221,9 @@ class SaveEditorApp:
             "personality_trait_loader": (plugins / "SVS_CustomPersonalityTraitLoader.dll").is_file(),
             "eternal_virgin": (plugins / "SVS_EternalVirgin.dll").is_file(),
             "pregnancy": (plugins / "SVS_Pregnancy.dll").is_file(),
+            "more_outfits": (plugins / "SVS_MoreOutfits.dll").is_file(),
+            "sardine_tail": (plugins / "SVS_SardineTail.dll").is_file(),
+            "sardine_head": (plugins / "SVS_SardineHead.dll").is_file(),
             "aa2_personality": aa2_present,
         }
 
@@ -4307,6 +4779,7 @@ class SaveEditorApp:
         detected_root = self._detect_game_root(path)
         if detected_root is not None and not self._game_root_explicit:
             self.game_root = detected_root
+            self._clothing_catalog = None
             self._update_game_path_display()
         self.mod_presence = self._scan_mods()
         if not self.mod_toggles_explicit:
@@ -4637,6 +5110,77 @@ class SaveEditorApp:
             except (OSError, ValueError):
                 pass
         return str(folder)
+
+    def _get_clothing_catalog(self):
+        if self._clothing_catalog is not None:
+            return self._clothing_catalog
+        if self.game_root is None:
+            QMessageBox.warning(
+                self.window, "No game folder",
+                "Choose the game folder in Editor Settings first.",
+            )
+            return None
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self._set_status("Loading clothing lists…")
+            QApplication.processEvents()
+            self._clothing_catalog = ClothingCatalog.load(self.game_root)
+        except Exception as exc:
+            QMessageBox.critical(
+                self.window, "Could not load clothing lists", str(exc)
+            )
+            return None
+        finally:
+            QApplication.restoreOverrideCursor()
+        return self._clothing_catalog
+
+    def show_character_clothes(self):
+        if (not self.save or self._char_actor_index is None):
+            return
+        catalog = self._get_clothing_catalog()
+        if catalog is None:
+            return
+        index = self._char_actor_index
+        working = copy.deepcopy(self.save.actor(index))
+        dialog = ClothingEditorDialog(
+            self.window, working, catalog,
+            include_mods=(self.mod_support
+                          and self.enabled_mods.get("sardine_tail", False)),
+            include_extra_outfits=(self.mod_support
+                                   and self.enabled_mods.get("more_outfits", False)),
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.modified:
+            self._push_save_undo()
+            self.save.actors[index] = working
+            self.modified = True
+            self.refresh_character_selector(index)
+            self._update_dirty_indicators()
+            self._update_undo_actions()
+            self._set_status(f"Updated clothes for {working.name}.")
+
+    def show_card_clothes(self):
+        if self.card is None:
+            return
+        catalog = self._get_clothing_catalog()
+        if catalog is None:
+            return
+        working = CharacterCard(
+            path=self.card.path, binary=self.card.to_bytes()
+        )
+        dialog = ClothingEditorDialog(
+            self.window, working, catalog,
+            include_mods=(self.mod_support
+                          and self.enabled_mods.get("sardine_tail", False)),
+            include_extra_outfits=(self.mod_support
+                                   and self.enabled_mods.get("more_outfits", False)),
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.modified:
+            self._push_card_undo()
+            self.card = working
+            self.card.binary_dirty = True
+            self._update_dirty_indicators()
+            self._update_undo_actions()
+            self._set_status("Updated clothes in the card.")
 
     def show_sardine_data(self):
         if self.card is None:

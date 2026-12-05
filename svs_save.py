@@ -1269,7 +1269,9 @@ class HumanDataCard:
                                     value = None
                                 if isinstance(value, dict):
                                     head = value
-                            elif name.endswith("SardineTail/mods.json"):
+                            elif (name.endswith("SardineTail/mods.json")
+                                  or name.endswith(
+                                      "SardineTail/modifications.json")):
                                 try:
                                     value = json.loads(archive.read(info))
                                 except (ValueError, KeyError):
@@ -1357,6 +1359,103 @@ class HumanDataCard:
         data = found[0].to_python() if found else None
         self._human_blocks[name] = data
         return data
+
+    def human_block_node(self, name: str, *, allow_array: bool = False,
+                         required: Sequence[str] | None = None):
+        layout = self.human_layout
+        if not layout or name not in layout["blocks"]:
+            return None
+        pos, size = layout["blocks"][name]
+        block = self.binary[layout["base"] + pos:layout["base"] + pos + size]
+        for offset in range(0, min(64, len(block))):
+            try:
+                node, end = _parse_msgpack(block, offset)
+            except SaveError:
+                continue
+            if allow_array and node.kind == "array" and end == len(block):
+                return node, offset
+            if node.kind != "map":
+                continue
+            if required:
+                try:
+                    keys = node.to_python().keys()
+                except Exception:
+                    continue
+                if not all(key in keys for key in required):
+                    continue
+            return node, offset
+        return None
+
+    @staticmethod
+    def _coordinate_map(data: bytes):
+        found = _find_block_node(data)
+        if not found:
+            return None
+        node, offset = found
+        try:
+            _node, end = _parse_msgpack(data, offset)
+        except SaveError:
+            return None
+        return node, offset, end
+
+    def human_coordinates(self) -> list[dict]:
+        found = self.human_block_node("Coordinate", allow_array=True)
+        if not found:
+            return []
+        node, _offset = found
+        if node.kind != "array":
+            return [node.to_python()]
+        coordinates = []
+        for item in (node.items or ()):
+            if item.kind == "map":
+                coordinates.append(item.to_python())
+            elif item.kind == "bin":
+                parsed = self._coordinate_map(item.value)
+                coordinates.append(parsed[0].to_python() if parsed else {})
+            else:
+                coordinates.append({})
+        return coordinates
+
+    def set_coordinate_values(
+        self, index: int, updates: Sequence[tuple[Sequence[Any], Any]]
+    ) -> None:
+        layout = self.human_layout
+        if not layout:
+            raise SaveError("could not locate the character card block header")
+        found = self.human_block_node("Coordinate", allow_array=True)
+        if not found:
+            raise SaveError("character card Coordinate block not found")
+        node, offset = found
+        if node.kind == "array":
+            if not 0 <= index < len(node.items or ()):
+                raise SaveError(f"coordinate index out of range: {index}")
+            target = (node.items or ())[index]
+            if target.kind == "bin":
+                parsed = self._coordinate_map(target.value)
+                if not parsed:
+                    raise SaveError(f"coordinate {index} is not readable")
+                coordinate, map_offset, map_end = parsed
+                for path, value in updates:
+                    coordinate.set_value(path, value)
+                target.set_value(
+                    [], target.value[:map_offset]
+                    + encode_node(coordinate)
+                    + target.value[map_end:]
+                )
+            elif target.kind == "map":
+                for path, value in updates:
+                    target.set_value(path, value)
+            else:
+                raise SaveError(f"coordinate {index} is not editable")
+        elif index == 0 and node.kind == "map":
+            for path, value in updates:
+                node.set_value(path, value)
+        else:
+            raise SaveError(f"coordinate index out of range: {index}")
+        pos, size = layout["blocks"]["Coordinate"]
+        block = self.binary[layout["base"] + pos:layout["base"] + pos + size]
+        new_block = block[:offset] + encode_node(node)
+        self._rebuild_binary(layout, "Coordinate", new_block)
 
     def set_human_block_values(
         self, name: str, updates: Sequence[tuple[Sequence[Any], Any]]
@@ -1613,6 +1712,9 @@ class CharacterCard(HumanDataCard):
             "format": "svs-card-parameters",
             "version": 1,
             "name": self.name,
+            "fangs": bool((self.human_block("Custom") or {}).get(
+                "doubleTooth", False
+            )),
             "parameter": {
                 key: human[key] for key in parameter_keys if key in human
             },
@@ -1651,6 +1753,10 @@ class CharacterCard(HumanDataCard):
                 continue
         if parameter_updates:
             self.set_human_block_values("Parameter", parameter_updates)
+        if isinstance(data.get("fangs"), bool) and self.human_block("Custom"):
+            self.set_human_block_values(
+                "Custom", [(["doubleTooth"], data["fangs"])]
+            )
 
         game_updates = []
         for key in ("job", "sexualTarget", "lvChastity", "lvSociability",
