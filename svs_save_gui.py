@@ -13,7 +13,9 @@ import argparse
 import calendar
 import datetime
 import glob
+import hashlib
 import json
+import zipfile
 import zlib
 import os
 import sys
@@ -83,10 +85,13 @@ from svs_save import (
     WorldSave,
     dump_save,
     parse_value,
+    rebuild_zip_archive,
+    validate_sardine_head,
+    validate_sardine_tail,
 )
 
 APP_TITLE = "SVS Save Editor — Summer Vacation Scramble"
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.1"
 UNDO_LIMIT = 10
 _MISSING = object()
 
@@ -1084,6 +1089,498 @@ class ImageViewDialog(QDialog):
 
 
 # ---------------------------------------------------------------------------
+# Sardine data (read-only)
+# ---------------------------------------------------------------------------
+
+class SardineDataDialog(QDialog):
+    """Read/edit SardineHead/SardineTail data embedded in a card."""
+
+    def __init__(self, parent, card: CharacterCard):
+        super().__init__(parent)
+        self.card = card
+        self.archives = card.sardine_archives()
+        self.modified = False
+        self._loading = False
+        self._dirty = False
+        self.current_index = 0
+        self.textures: list[tuple[str, str, bytes]] = []
+        self.texture_replacements: dict[str, tuple[str, bytes]] = {}
+        self.setWindowTitle(f"Sardine data — {card.name}")
+        self.resize(940, 720)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        sources = sorted({archive.source for archive in self.archives})
+        if self.archives:
+            head = any(a.head_modifications is not None for a in self.archives)
+            tail = any(a.tail_modifications is not None for a in self.archives)
+            texture_count = sum(len(a.textures) for a in self.archives)
+            summary_text = (
+                f"Archives: {len(self.archives)}"
+                f"   SardineHead data: {'yes' if head else 'no'}"
+                f"   SardineTail data: {'yes' if tail else 'no'}"
+                f"   Embedded textures: {texture_count}\n"
+                f"Source: {', '.join(sources)}"
+            )
+        else:
+            summary_text = (
+                "No SardineHead or SardineTail archive was found in this card."
+            )
+        summary = QLabel(summary_text)
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+
+        archive_row = QHBoxLayout()
+        archive_row.addWidget(QLabel("Archive:"))
+        self.archive_combo = QComboBox()
+        for archive in self.archives:
+            self.archive_combo.addItem(
+                f"{archive.source} ({len(archive.entries)} entries)"
+            )
+        self.archive_combo.setEnabled(bool(self.archives))
+        self.archive_combo.currentIndexChanged.connect(self._archive_changed)
+        archive_row.addWidget(self.archive_combo, 1)
+        layout.addLayout(archive_row)
+
+        note = QLabel(
+            "Editing writes this archive back into the card. Keep a card "
+            "backup; invalid material JSON can break the Sardine mod."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        tabs = QTabWidget()
+        layout.addWidget(tabs, 1)
+
+        self.entries_table = QTableWidget(0, 4)
+        self.entries_table.setHorizontalHeaderLabels(
+            ["Source", "Entry", "Size", "Packed"]
+        )
+        self.entries_table.verticalHeader().setVisible(False)
+        self.entries_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.entries_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        header = self.entries_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        tabs.addTab(self.entries_table, "Entries")
+
+        self.head_view = QPlainTextEdit()
+        self.head_view.setPlaceholderText(
+            "No SardineHead data. Enter a JSON object to add it."
+        )
+        self.head_view.textChanged.connect(self._mark_dirty)
+        tabs.addTab(self.head_view, "SardineHead")
+
+        self.tail_view = QPlainTextEdit()
+        self.tail_view.setPlaceholderText(
+            "No SardineTail data. Enter a JSON object to add it."
+        )
+        self.tail_view.textChanged.connect(self._mark_dirty)
+        tabs.addTab(self.tail_view, "SardineTail")
+
+        texture_tab = QWidget()
+        texture_layout = QHBoxLayout(texture_tab)
+        texture_layout.setContentsMargins(0, 0, 0, 0)
+        self.texture_list = QListWidget()
+        self.texture_list.setMinimumWidth(340)
+        self.texture_list.currentItemChanged.connect(self._select_texture)
+        texture_layout.addWidget(self.texture_list, 1)
+
+        preview_box = QVBoxLayout()
+        self.texture_preview = QLabel("No texture selected")
+        self.texture_preview.setAlignment(Qt.AlignCenter)
+        self.texture_preview.setMinimumSize(300, 300)
+        self.texture_preview.setFrameShape(QFrame.StyledPanel)
+        preview_box.addWidget(self.texture_preview, 1)
+        texture_buttons = QHBoxLayout()
+        self.texture_view_button = QPushButton("View image")
+        self.texture_view_button.setEnabled(False)
+        self.texture_view_button.clicked.connect(self._view_texture)
+        texture_buttons.addWidget(self.texture_view_button)
+        self.texture_replace_button = QPushButton("Replace texture…")
+        self.texture_replace_button.setEnabled(False)
+        self.texture_replace_button.clicked.connect(self.replace_texture)
+        texture_buttons.addWidget(self.texture_replace_button)
+        preview_box.addLayout(texture_buttons)
+        texture_layout.addLayout(preview_box)
+        tabs.addTab(texture_tab, "Textures")
+
+        actions = QHBoxLayout()
+        self.export_archive_button = QPushButton("Export archive…")
+        self.export_archive_button.setEnabled(bool(self.archives))
+        self.export_archive_button.clicked.connect(self.export_archive)
+        actions.addWidget(self.export_archive_button)
+        actions.addStretch(1)
+        self.apply_button = QPushButton("Apply changes")
+        self.apply_button.setEnabled(False)
+        self.apply_button.clicked.connect(self.apply_changes)
+        actions.addWidget(self.apply_button)
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        actions.addWidget(close)
+        layout.addLayout(actions)
+
+        if self.archives:
+            self._load_archive(0)
+
+    # -- archive selection -------------------------------------------------
+
+    def _archive_changed(self, index: int):
+        if self._loading or index == self.current_index:
+            return
+        if self._dirty:
+            answer = QMessageBox.question(
+                self,
+                "Discard changes",
+                "Discard unsaved Sardine changes in this archive?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self._loading = True
+                self.archive_combo.setCurrentIndex(self.current_index)
+                self._loading = False
+                return
+        self._load_archive(index)
+
+    def _load_archive(self, index: int):
+        self._loading = True
+        try:
+            self.current_index = index
+            archive = self.archives[index]
+            self._populate_entries(archive)
+            self.head_view.setPlainText(
+                json.dumps(
+                    archive.head_modifications, indent=2, ensure_ascii=False
+                ) if archive.head_modifications is not None else ""
+            )
+            self.tail_view.setPlainText(
+                json.dumps(
+                    archive.tail_modifications, indent=2, ensure_ascii=False
+                ) if archive.tail_modifications is not None else ""
+            )
+            self._populate_textures(archive)
+            editable = archive.chunk_start >= 0
+            self.head_view.setReadOnly(not editable)
+            self.tail_view.setReadOnly(not editable)
+            self._dirty = False
+            self.apply_button.setEnabled(False)
+        finally:
+            self._loading = False
+
+    def _populate_entries(self, archive):
+        self.entries_table.setRowCount(0)
+        for entry in archive.entries:
+            row = self.entries_table.rowCount()
+            self.entries_table.insertRow(row)
+            self.entries_table.setItem(row, 0, QTableWidgetItem(archive.source))
+            self.entries_table.setItem(row, 1, QTableWidgetItem(entry.name))
+            self.entries_table.setItem(row, 2, QTableWidgetItem(f"{entry.size:,}"))
+            self.entries_table.setItem(
+                row, 3, QTableWidgetItem(f"{entry.packed_size:,}")
+            )
+
+    def _populate_textures(self, archive):
+        self._loading = True
+        try:
+            self.texture_list.clear()
+            self.textures = []
+            self.texture_replacements.clear()
+            self.texture_replace_button.setEnabled(False)
+            for name, data in sorted(archive.textures.items()):
+                self.textures.append((archive.source, name, data))
+                item = QListWidgetItem(name.rsplit("/", 1)[-1] or name)
+                item.setToolTip(f"{archive.source}\n{name}\n{len(data):,} bytes")
+                item.setData(Qt.UserRole, len(self.textures) - 1)
+                pixmap = QPixmap()
+                if pixmap.loadFromData(data):
+                    item.setIcon(QIcon(pixmap.scaled(
+                        QSize(64, 64), Qt.KeepAspectRatio,
+                        Qt.SmoothTransformation,
+                    )))
+                self.texture_list.addItem(item)
+            if self.textures:
+                self.texture_list.setCurrentRow(0)
+            else:
+                self.texture_preview.setPixmap(QPixmap())
+                self.texture_preview.setText("No embedded textures")
+        finally:
+            self._loading = False
+
+    def _mark_dirty(self):
+        if self._loading:
+            return
+        self._dirty = True
+        self.apply_button.setEnabled(
+            bool(self.archives)
+            and self.archives[self.current_index].chunk_start >= 0
+        )
+
+    # -- texture preview / replacement -------------------------------------
+
+    def _select_texture(self, current: QListWidgetItem | None,
+                        _previous: QListWidgetItem | None):
+        self.texture_view_button.setEnabled(False)
+        self.texture_replace_button.setEnabled(False)
+        if current is None:
+            self.texture_preview.setText("No texture selected")
+            self.texture_preview.setPixmap(QPixmap())
+            return
+        index = current.data(Qt.UserRole)
+        if not isinstance(index, int) or not 0 <= index < len(self.textures):
+            return
+        _source, _name, data = self.textures[index]
+        pixmap = QPixmap()
+        if not pixmap.loadFromData(data):
+            self.texture_preview.setPixmap(QPixmap())
+            self.texture_preview.setText("Cannot preview this texture")
+            return
+        self.texture_preview.setPixmap(pixmap.scaled(
+            self.texture_preview.size(), Qt.KeepAspectRatio,
+            Qt.SmoothTransformation,
+        ))
+        self.texture_view_button.setEnabled(True)
+        self.texture_replace_button.setEnabled(
+            self.archives[self.current_index].chunk_start >= 0
+        )
+
+    def _view_texture(self):
+        current = self.texture_list.currentItem()
+        if current is None:
+            return
+        index = current.data(Qt.UserRole)
+        if not isinstance(index, int) or not 0 <= index < len(self.textures):
+            return
+        _source, name, data = self.textures[index]
+        pixmap = QPixmap()
+        if pixmap.loadFromData(data):
+            ImageViewDialog(
+                self, name.rsplit("/", 1)[-1] or "Sardine texture", pixmap
+            ).exec()
+
+    @staticmethod
+    def _replace_texture_hash(value, old_hash: str, new_hash: str) -> bool:
+        changed = False
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key == "TextureHashes" and isinstance(item, dict):
+                    for name, texture_hash in list(item.items()):
+                        if texture_hash == old_hash:
+                            item[name] = new_hash
+                            changed = True
+                else:
+                    changed = SardineDataDialog._replace_texture_hash(
+                        item, old_hash, new_hash
+                    ) or changed
+        elif isinstance(value, list):
+            for item in value:
+                changed = SardineDataDialog._replace_texture_hash(
+                    item, old_hash, new_hash
+                ) or changed
+        return changed
+
+    def replace_texture(self):
+        if self.archives[self.current_index].chunk_start < 0:
+            return
+        current = self.texture_list.currentItem()
+        if current is None:
+            return
+        index = current.data(Qt.UserRole)
+        if not isinstance(index, int) or not 0 <= index < len(self.textures):
+            return
+        _source, old_name, _old_data = self.textures[index]
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Replace Sardine texture", "", "PNG image (*.png);;All files (*)"
+        )
+        if not path:
+            return
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+        except OSError as exc:
+            QMessageBox.critical(self, "Could not read texture", str(exc))
+            return
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            QMessageBox.warning(self, "Invalid texture", "Choose a PNG image.")
+            return
+        head_text = self.head_view.toPlainText().strip()
+        if not head_text:
+            QMessageBox.warning(
+                self,
+                "No SardineHead data",
+                "This archive has no SardineHead JSON, so the texture cannot "
+                "be referenced safely.",
+            )
+            return
+        try:
+            head = json.loads(head_text)
+        except ValueError as exc:
+            QMessageBox.warning(
+                self, "Invalid SardineHead JSON",
+                f"Fix the SardineHead JSON first:\n{exc}",
+            )
+            return
+        if not isinstance(head, dict):
+            QMessageBox.warning(
+                self, "Invalid SardineHead JSON",
+                "The SardineHead JSON must be an object.",
+            )
+            return
+        problems = validate_sardine_head(head)
+        if problems:
+            shown = "\n".join(f"• {item}" for item in problems[:20])
+            QMessageBox.warning(
+                self, "Invalid SardineHead data",
+                f"SardineHead data has invalid fields:\n\n{shown}",
+            )
+            return
+        new_hash = hashlib.sha256(data).hexdigest().upper()
+        old_hash = old_name.rsplit("/", 1)[-1]
+        changed = self._replace_texture_hash(head, old_hash, new_hash)
+        if not changed:
+            QMessageBox.warning(
+                self,
+                "Unreferenced texture",
+                "No TextureHashes entry references this texture. "
+                "The texture was not replaced.",
+            )
+            return
+        new_name = old_name.rsplit("/", 1)[0] + "/" + new_hash
+        self.texture_replacements[old_name] = (new_name, data)
+        self._loading = True
+        try:
+            self.head_view.setPlainText(
+                json.dumps(head, indent=2, ensure_ascii=False)
+            )
+        finally:
+            self._loading = False
+        self._dirty = True
+        self.apply_button.setEnabled(
+            self.archives[self.current_index].chunk_start >= 0
+        )
+        self.textures[index] = (_source, new_name, data)
+        current.setText(new_hash)
+        current.setToolTip(f"{_source}\n{new_name}\n{len(data):,} bytes")
+        pixmap = QPixmap()
+        if pixmap.loadFromData(data):
+            current.setIcon(QIcon(pixmap.scaled(
+                QSize(64, 64), Qt.KeepAspectRatio, Qt.SmoothTransformation
+            )))
+        self.texture_preview.setPixmap(pixmap.scaled(
+            self.texture_preview.size(), Qt.KeepAspectRatio,
+            Qt.SmoothTransformation,
+        ))
+
+    # -- apply / export ----------------------------------------------------
+
+    def apply_changes(self):
+        if not self.archives:
+            return
+        archive = self.archives[self.current_index]
+        if archive.chunk_start < 0:
+            return
+        replacements: dict[str, bytes] = {}
+        additions: dict[str, bytes] = {}
+        removals: set[str] = set()
+        head_name = next(
+            (entry.name for entry in archive.entries
+             if entry.name.endswith("SardineHead/modifications.json")),
+            None,
+        )
+        tail_name = next(
+            (entry.name for entry in archive.entries
+             if entry.name.endswith("SardineTail/mods.json")),
+            None,
+        )
+        for name, view, existing, default in (
+            ("SardineHead", self.head_view, head_name,
+             "SardineHead\\modifications.json"),
+            ("SardineTail", self.tail_view, tail_name,
+             "SardineTail\\mods.json"),
+        ):
+            text = view.toPlainText().strip()
+            if not text:
+                continue
+            try:
+                value = json.loads(text)
+            except ValueError as exc:
+                QMessageBox.warning(
+                    self, f"Invalid {name} JSON",
+                    f"Fix the {name} JSON first:\n{exc}",
+                )
+                return
+            if not isinstance(value, dict):
+                QMessageBox.warning(
+                    self, f"Invalid {name} JSON",
+                    f"The {name} JSON must be an object.",
+                )
+                return
+            problems = (
+                validate_sardine_head(value)
+                if name == "SardineHead"
+                else validate_sardine_tail(value)
+            )
+            if problems:
+                shown = "\n".join(f"• {item}" for item in problems[:20])
+                QMessageBox.warning(
+                    self, f"Invalid {name} data",
+                    f"{name} data has invalid fields:\n\n{shown}",
+                )
+                return
+            payload = json.dumps(
+                value, indent=2, ensure_ascii=False
+            ).encode("utf-8")
+            if existing:
+                replacements[existing] = payload
+            else:
+                additions[default] = payload
+        existing_names = {entry.name for entry in archive.entries}
+        for old_name, (new_name, data) in self.texture_replacements.items():
+            removals.add(old_name)
+            if new_name not in existing_names or new_name == old_name:
+                additions[new_name.replace("/", "\\")] = data
+        try:
+            new_zip = rebuild_zip_archive(
+                archive.data, replacements, additions, removals
+            )
+            self.card.replace_sardine_archive(archive, new_zip)
+        except (SaveError, OSError, zipfile.BadZipFile) as exc:
+            QMessageBox.critical(self, "Could not update Sardine data", str(exc))
+            return
+        self.modified = True
+        self.accept()
+
+    def export_archive(self):
+        index = self.archive_combo.currentIndex()
+        if not 0 <= index < len(self.archives):
+            return
+        archive = self.archives[index]
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Sardine archive",
+            f"{self.card.name}-sardine.zip",
+            "ZIP archive (*.zip);;All files (*)",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "wb") as handle:
+                handle.write(archive.data)
+        except OSError as exc:
+            QMessageBox.critical(self, "Could not export archive", str(exc))
+            return
+        QMessageBox.information(
+            self, "Archive exported", f"Wrote {len(archive.data):,} bytes."
+        )
+
+
+# ---------------------------------------------------------------------------
 # Close guard
 # ---------------------------------------------------------------------------
 
@@ -1413,6 +1910,9 @@ class SaveEditorApp:
         self.restore_card_button = QPushButton("Restore backup…")
         self.restore_card_button.setEnabled(False)
         card_tools.addWidget(self.restore_card_button)
+        self.sardine_card_button = QPushButton("Sardine data…")
+        self.sardine_card_button.setEnabled(False)
+        card_tools.addWidget(self.sardine_card_button)
         card_tools.addStretch(1)
         cards_layout.addLayout(card_tools)
         self.card_filter = QLineEdit()
@@ -1649,6 +2149,7 @@ class SaveEditorApp:
             self.import_card_button.setEnabled(False)
             self.copy_card_button.setEnabled(False)
             self.restore_card_button.setEnabled(False)
+            self.sardine_card_button.setEnabled(False)
             self.card_view_button.setEnabled(False)
             placeholder = QLabel(
                 "Open or drag a character card to edit its parameters. "
@@ -1781,6 +2282,7 @@ class SaveEditorApp:
         self.export_card_button.setEnabled(True)
         self.import_card_button.setEnabled(True)
         self.copy_card_button.setEnabled(True)
+        self.sardine_card_button.setEnabled(True)
         human = card.human_parameter
         game = card.human_game_parameter
         traits = (game.get("individuality") or {}).get("answer") or []
@@ -3002,6 +3504,7 @@ class SaveEditorApp:
         self.import_card_button.clicked.connect(self.import_card_parameters)
         self.copy_card_button.clicked.connect(self.copy_card_parameters)
         self.restore_card_button.clicked.connect(self.restore_card_backup)
+        self.sardine_card_button.clicked.connect(self.show_sardine_data)
         self.export_button.clicked.connect(self.export_json)
         self.edit_button.clicked.connect(self.edit_selected)
         self.search_next_button.clicked.connect(self.find_next)
@@ -4135,6 +4638,21 @@ class SaveEditorApp:
                 pass
         return str(folder)
 
+    def show_sardine_data(self):
+        if self.card is None:
+            return
+        working = CharacterCard(
+            path=self.card.path, binary=self.card.to_bytes()
+        )
+        dialog = SardineDataDialog(self.window, working)
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.modified:
+            self._push_card_undo()
+            self.card = working
+            self.card.binary_dirty = True
+            self._update_dirty_indicators()
+            self._update_undo_actions()
+            self._set_status("Updated Sardine data in the card.")
+
     def choose_card(self):
         if not self._confirm_card_discard():
             return
@@ -4324,7 +4842,7 @@ class SaveEditorApp:
         if not path:
             return
         try:
-            card.save(path, backup=False)
+            card.save(path, backup=True)
         except (OSError, SaveError) as exc:
             QMessageBox.critical(self.window, "Could not save card", str(exc))
             return
@@ -4353,7 +4871,7 @@ class SaveEditorApp:
         if not path:
             return
         try:
-            self.save.save(path, backup=False)
+            self.save.save(path, backup=True)
         except (OSError, SaveError) as exc:
             QMessageBox.critical(self.window, "Could not save", str(exc))
             return

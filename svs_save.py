@@ -26,12 +26,15 @@ from __future__ import annotations
 import argparse
 import calendar
 import datetime as _dt
+import io
 import json
 import os
 import shutil
 import msgpack
 import struct
 import sys
+import zipfile
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator, Sequence
 
@@ -40,11 +43,46 @@ __all__ = [
     "MsgNode",
     "ActorRecord",
     "CharacterCard",
+    "SardineArchive",
+    "SardineEntry",
     "WorldSave",
     "load_world",
     "parse_value",
     "main",
+    "rebuild_zip_archive",
+    "validate_sardine_head",
+    "validate_sardine_tail",
 ]
+
+
+def _atomic_write(path: str, data: bytes, *, backup: bool = True) -> None:
+    """Write bytes with backup, fsync and atomic replacement."""
+    if backup and os.path.exists(path):
+        stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        shutil.copy2(path, f"{path}.{stamp}.bak")
+    tmp = f"{path}.tmp"
+    try:
+        with open(tmp, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        if os.name != "nt":
+            try:
+                directory = os.path.dirname(os.path.abspath(path)) or "."
+                dir_fd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 FAVOR_CATEGORIES = ("Love", "Friend", "Distant", "Hate")
@@ -288,6 +326,13 @@ class MsgNode:
         elif self.kind == "str":
             if not isinstance(value, str):
                 value = str(value)
+        elif self.kind == "bin":
+            if isinstance(value, str):
+                raise SaveError("expected bytes, got text")
+            try:
+                value = bytes(value)
+            except (TypeError, ValueError):
+                raise SaveError(f"expected bytes, got {value!r}") from None
         elif self.kind == "nil":
             if value is not None:
                 raise SaveError("only null can be written to a nil value")
@@ -902,6 +947,198 @@ def _validate_card_parameters(human: dict, game: dict,
     return errors, warnings
 
 
+@dataclass(frozen=True)
+class SardineEntry:
+    name: str
+    size: int
+    packed_size: int
+
+
+@dataclass(frozen=True)
+class SardineArchive:
+    source: str
+    entries: tuple[SardineEntry, ...]
+    head_modifications: dict | None
+    tail_modifications: dict | None
+    textures: dict[str, bytes]
+    data: bytes
+    png: bytes = b""
+    chunk_start: int = -1
+    chunk_length: int = 0
+
+
+_MOD_FIELDS = {
+    "IntValues", "FloatValues", "RangeValues", "ColorValues",
+    "VectorValues", "TextureHashes",
+}
+
+
+def _as_number(value) -> bool:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return True
+    if isinstance(value, str):
+        try:
+            float(value)
+            return True
+        except ValueError:
+            return False
+    return False
+
+
+def _as_integer(value) -> bool:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return True
+    if isinstance(value, str):
+        try:
+            int(value)
+            return True
+        except ValueError:
+            return False
+    return False
+
+
+def _validate_sardine_mods_object(value: dict, path: str,
+                                  errors: list[str]) -> None:
+    if not isinstance(value, dict):
+        errors.append(f"{path}: expected an object")
+        return
+    if "Shader" in value and value["Shader"] is not None \
+            and not isinstance(value["Shader"], str):
+        errors.append(f"{path}.Shader: expected text or null")
+    if "Rendering" in value:
+        rendering = value["Rendering"]
+        if not (
+            (isinstance(rendering, int) and not isinstance(rendering, bool))
+            or rendering in ("0", "1", "2")
+            or rendering in ("Unmanaged", "Enabled", "Disabled")
+        ):
+            errors.append(f"{path}.Rendering: expected 0/1/2 or a mode name")
+    for key in ("IntValues", "FloatValues", "RangeValues",
+                "ColorValues", "VectorValues", "TextureHashes"):
+        if key not in value:
+            continue
+        table = value[key]
+        if not isinstance(table, dict):
+            errors.append(f"{path}.{key}: expected an object")
+            continue
+        for name, item in table.items():
+            if not isinstance(name, str):
+                errors.append(f"{path}.{key}: keys must be text")
+                continue
+            if key == "IntValues":
+                if not _as_integer(item):
+                    errors.append(f"{path}.{key}.{name}: expected an integer")
+            elif key in ("FloatValues", "RangeValues"):
+                if not _as_number(item):
+                    errors.append(f"{path}.{key}.{name}: expected a number")
+            elif key == "TextureHashes":
+                if not isinstance(item, str):
+                    errors.append(f"{path}.{key}.{name}: expected text")
+            else:
+                if isinstance(item, dict):
+                    for axis in ("x", "y", "z", "w"):
+                        if axis in item and not _as_number(item[axis]):
+                            errors.append(
+                                f"{path}.{key}.{name}.{axis}: expected a number"
+                            )
+                elif isinstance(item, (list, tuple)) and len(item) == 4:
+                    if not all(_as_number(component) for component in item):
+                        errors.append(
+                            f"{path}.{key}.{name}: expected four numbers"
+                        )
+                else:
+                    errors.append(
+                        f"{path}.{key}.{name}: expected x/y/z/w or four numbers"
+                    )
+
+
+def validate_sardine_head(data) -> list[str]:
+    """Validate the structural types in SardineHead modifications JSON."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["SardineHead: expected an object"]
+    if _MOD_FIELDS.intersection(data) or "Shader" in data or "Rendering" in data:
+        _validate_sardine_mods_object(data, "SardineHead", errors)
+        return errors
+
+    def walk(value, path: str):
+        if not isinstance(value, dict):
+            errors.append(f"{path}: expected an object")
+            return
+        if (_MOD_FIELDS.intersection(value)
+                or "Shader" in value or "Rendering" in value):
+            _validate_sardine_mods_object(value, path, errors)
+            return
+        for key, item in value.items():
+            walk(item, f"{path}.{key}")
+
+    walk(data, "SardineHead")
+    return errors
+
+
+def validate_sardine_tail(data) -> list[str]:
+    """Validate the structural types in SardineTail mods JSON."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return ["SardineTail: expected an object"]
+
+    def walk(value, path: str):
+        if isinstance(value, dict):
+            lowered = {str(key): item for key, item in value.items()}
+            if "PkgId" in lowered and not isinstance(lowered["PkgId"], str):
+                errors.append(f"{path}.PkgId: expected text")
+            if "ModId" in lowered and not isinstance(lowered["ModId"], str):
+                errors.append(f"{path}.ModId: expected text")
+            if "PkgVersion" in lowered and not isinstance(
+                    lowered["PkgVersion"], str):
+                errors.append(f"{path}.PkgVersion: expected text")
+            if "Category" in lowered and not isinstance(
+                    lowered["Category"], (str, int)):
+                errors.append(f"{path}.Category: expected text or integer")
+            for key, item in value.items():
+                walk(item, f"{path}.{key}")
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                walk(item, f"{path}[{index}]")
+        elif value is not None and not isinstance(value, (str, int, float, bool)):
+            errors.append(f"{path}: invalid JSON value")
+
+    walk(data, "SardineTail")
+    return errors
+
+
+def rebuild_zip_archive(
+    data: bytes,
+    replacements: dict[str, bytes] | None = None,
+    additions: dict[str, bytes] | None = None,
+    removals: set[str] | None = None,
+) -> bytes:
+    """Rebuild a ZIP archive, preserving order and entry metadata."""
+    replacements = replacements or {}
+    additions = additions or {}
+    removals = removals or set()
+    with zipfile.ZipFile(io.BytesIO(data)) as source:
+        comment = source.comment
+        entries = [(info, source.read(info)) for info in source.infolist()]
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w") as target:
+        target.comment = comment
+        for info, payload in entries:
+            normalized = info.filename.replace("\\", "/")
+            if normalized in removals:
+                continue
+            payload = replacements.get(normalized, payload)
+            clone = zipfile.ZipInfo(info.filename, info.date_time)
+            clone.compress_type = info.compress_type
+            clone.external_attr = info.external_attr
+            clone.internal_attr = info.internal_attr
+            clone.create_system = info.create_system
+            target.writestr(clone, payload)
+        for name, payload in additions.items():
+            target.writestr(name, payload)
+    return output.getvalue()
+
+
 class HumanDataCard:
     """Shared HumanData block reader/editor used by save actors and cards."""
 
@@ -915,6 +1152,196 @@ class HumanDataCard:
     @property
     def human_parameter(self) -> dict:
         return self.human_block("Parameter") or {}
+
+    @staticmethod
+    def _png_end(blob: bytes) -> int:
+        marker = b"IEND\xaeB`\x82"
+        position = blob.rfind(marker)
+        return position + len(marker) if position >= 0 else 0
+
+    @staticmethod
+    def _fsbn_chunks(blob: bytes):
+        """Yield (chunk_start, data_length, data) for Fishbone PNG chunks."""
+        if not blob.startswith(b"\x89PNG\r\n\x1a\n"):
+            return
+        position = 8
+        while position + 12 <= len(blob):
+            length = struct.unpack_from(">I", blob, position)[0]
+            chunk_type = blob[position + 4:position + 8]
+            data_start = position + 8
+            data_end = data_start + length
+            if data_end + 4 > len(blob):
+                return
+            if chunk_type == b"fsBN":
+                yield position, length, blob[data_start:data_end]
+            position = data_end + 4
+
+    @classmethod
+    def _archives_in_png(cls, blob: bytes):
+        """Yield (archive, chunk_start, data_length, png) from a PNG image."""
+        found = False
+        for chunk_start, length, data in cls._fsbn_chunks(blob):
+            try:
+                with zipfile.ZipFile(io.BytesIO(data)) as handle:
+                    handle.infolist()
+            except (OSError, zipfile.BadZipFile):
+                continue
+            found = True
+            yield data, chunk_start, length, blob
+        if found:
+            return
+        # Fallback for archives not wrapped in a Fishbone fsBN chunk.
+        position = 0
+        while True:
+            eocd = blob.find(b"PK\x05\x06", position)
+            if eocd < 0:
+                return
+            position = eocd + 4
+            if eocd + 22 > len(blob):
+                continue
+            try:
+                (_signature, _disk, _cd_disk, _disk_entries,
+                 total_entries, cd_size, cd_offset,
+                 comment_length) = struct.unpack_from("<IHHHHIIH", blob, eocd)
+            except struct.error:
+                continue
+            if not total_entries:
+                continue
+            start = eocd - cd_size - cd_offset
+            end = eocd + 22 + comment_length
+            if (start < 0 or end > len(blob)
+                    or not blob.startswith(b"PK\x03\x04", start)):
+                continue
+            archive = blob[start:end]
+            try:
+                with zipfile.ZipFile(io.BytesIO(archive)) as handle:
+                    handle.infolist()
+            except (OSError, zipfile.BadZipFile):
+                continue
+            yield archive, -1, 0, b""
+
+    def _png_blobs(self):
+        layout = self.human_layout
+        if layout:
+            prefix = self.binary[:layout["header_start"]]
+            end = self._png_end(prefix)
+            if end:
+                yield "card image", prefix[:end]
+        image_data = self.human_game_parameter.get("imageData")
+        if isinstance(image_data, (bytes, bytearray)):
+            image = bytes(image_data)
+            if image.startswith(b"\x89PNG\r\n\x1a\n"):
+                end = self._png_end(image)
+                if end:
+                    yield "preview image", image[:end]
+
+    def sardine_archives(self) -> list[SardineArchive]:
+        """Read SardineHead/SardineTail archives embedded in card images."""
+        archives: list[SardineArchive] = []
+        seen: set[bytes] = set()
+        for source, blob in self._png_blobs():
+            for raw, chunk_start, chunk_length, png in self._archives_in_png(blob):
+                if raw in seen:
+                    continue
+                try:
+                    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                        names = [
+                            info.filename.replace("\\", "/")
+                            for info in archive.infolist()
+                        ]
+                        if not any(
+                            "SardineHead/" in name or "SardineTail/" in name
+                            for name in names
+                        ):
+                            continue
+                        entries: list[SardineEntry] = []
+                        head = None
+                        tail = None
+                        textures: dict[str, bytes] = {}
+                        for info, name in zip(archive.infolist(), names):
+                            entries.append(SardineEntry(
+                                name, info.file_size, info.compress_size
+                            ))
+                            if name.endswith("SardineHead/modifications.json"):
+                                try:
+                                    value = json.loads(archive.read(info))
+                                except (ValueError, KeyError):
+                                    value = None
+                                if isinstance(value, dict):
+                                    head = value
+                            elif name.endswith("SardineTail/mods.json"):
+                                try:
+                                    value = json.loads(archive.read(info))
+                                except (ValueError, KeyError):
+                                    value = None
+                                if isinstance(value, dict):
+                                    tail = value
+                            elif ("SardineHead/textures/" in name
+                                  or "SardineTail/textures/" in name):
+                                textures[name] = archive.read(info)
+                except (OSError, zipfile.BadZipFile):
+                    continue
+                seen.add(raw)
+                archives.append(SardineArchive(
+                    source=source,
+                    entries=tuple(entries),
+                    head_modifications=head,
+                    tail_modifications=tail,
+                    textures=textures,
+                    data=raw,
+                    png=png,
+                    chunk_start=chunk_start,
+                    chunk_length=chunk_length,
+                ))
+        return archives
+
+    def replace_sardine_archive(self, archive: SardineArchive,
+                                new_data: bytes) -> None:
+        """Replace one card-embedded Sardine archive with rebuilt ZIP bytes."""
+        if archive.chunk_start < 0 or not archive.png:
+            raise SaveError(
+                "this Sardine archive is not wrapped in an editable PNG chunk"
+            )
+        chunk_data = archive.png[
+            archive.chunk_start + 8:
+            archive.chunk_start + 8 + archive.chunk_length
+        ]
+        if chunk_data != archive.data:
+            raise SaveError("Sardine archive changed while editing")
+        if not new_data.startswith(b"PK\x03\x04"):
+            raise SaveError("rebuilt Sardine archive is not a ZIP file")
+        chunk = (
+            struct.pack(">I", len(new_data))
+            + b"fsBN"
+            + new_data
+            + struct.pack(">I", zlib.crc32(b"fsBN" + new_data) & 0xFFFFFFFF)
+        )
+        chunk_end = archive.chunk_start + 12 + archive.chunk_length
+        new_png = (
+            archive.png[:archive.chunk_start]
+            + chunk
+            + archive.png[chunk_end:]
+        )
+        if archive.source == "card image":
+            layout = self.human_layout
+            if not layout:
+                raise SaveError("could not locate the character card block header")
+            prefix = self.binary[:layout["header_start"] - 4]
+            png_end = self._png_end(prefix)
+            if prefix[:png_end] != archive.png:
+                raise SaveError("card image changed while editing Sardine data")
+            suffix = self.binary[layout["header_start"] - 4:]
+            self.binary = new_png + prefix[png_end:] + suffix
+            self.binary_dirty = True
+            self._human_layout = None
+            self._human_param = None
+            self._human_blocks.clear()
+        elif archive.source == "preview image":
+            self.set_human_block_values(
+                "GameParameter_SV", [(["imageData"], new_png)]
+            )
+        else:
+            raise SaveError(f"unsupported Sardine archive source: {archive.source}")
 
     def human_block(self, name: str) -> dict | None:
         if name in self._human_blocks:
@@ -1265,13 +1692,7 @@ class CharacterCard(HumanDataCard):
     def save(self, path: str | os.PathLike | None = None, *,
              backup: bool = True) -> None:
         target = os.fspath(path) if path is not None else self.path
-        if backup and os.path.exists(target):
-            stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            shutil.copy2(target, f"{target}.{stamp}.bak")
-        tmp = f"{target}.tmp"
-        with open(tmp, "wb") as handle:
-            handle.write(self.binary)
-        os.replace(tmp, target)
+        _atomic_write(target, self.binary, backup=backup)
         self.path = target
         self.binary_dirty = False
 
@@ -1972,14 +2393,7 @@ class WorldSave:
 
     def save(self, path: str | os.PathLike, *, backup: bool = True) -> None:
         path = os.fspath(path)
-        data = self.to_bytes()
-        if backup and os.path.exists(path):
-            stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            shutil.copy2(path, f"{path}.{stamp}.bak")
-        tmp = f"{path}.tmp"
-        with open(tmp, "wb") as handle:
-            handle.write(data)
-        os.replace(tmp, path)
+        _atomic_write(path, self.to_bytes(), backup=backup)
 
 
 # ---------------------------------------------------------------------------

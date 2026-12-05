@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import glob
+import json
 import os
 import struct
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -16,6 +19,9 @@ from svs_save import (
     WorldSave,
     encode_node,
     parse_msgpack,
+    rebuild_zip_archive,
+    validate_sardine_head,
+    validate_sardine_tail,
 )
 
 GAME_SAVE_DIR = (
@@ -26,6 +32,10 @@ GAME_CARD_DIR = (
     "/mnt/5ec8cdaf-5630-4914-b165-100a7f09b041/Games/"
     "Summer Vacation Scramble/UserData/chara/female"
 )
+SARDINE_CARD = os.path.abspath(os.path.join(
+    os.path.dirname(__file__), "..", "..", "..",
+    "SVS_Misc", "Cards", "SV_F_20260415183547454.png",
+))
 
 
 def _world_bytes() -> bytes:
@@ -571,6 +581,106 @@ class SaveFormatTests(unittest.TestCase):
         target.apply_parameter_data(source.parameter_data())
         self.assertEqual(target.human_parameter.get("sex"), original_sex)
         self.assertEqual(target.validate()[0], [])
+
+    def test_sardine_archive_read_only(self):
+        if not os.path.isfile(SARDINE_CARD):
+            self.skipTest("SardineHead test card is not available")
+        card = CharacterCard.load(SARDINE_CARD)
+        original = card.to_bytes()
+        archives = card.sardine_archives()
+        self.assertEqual(len(archives), 1)
+        archive = archives[0]
+        self.assertEqual(archive.source, "card image")
+        names = [entry.name for entry in archive.entries]
+        self.assertTrue(any(name.endswith("SardineHead/modifications.json")
+                            for name in names))
+        self.assertTrue(any(name.endswith("SardineTail/mods.json")
+                            for name in names))
+        self.assertIsInstance(archive.head_modifications, dict)
+        self.assertIsInstance(archive.tail_modifications, dict)
+        self.assertEqual(validate_sardine_head(archive.head_modifications), [])
+        self.assertEqual(validate_sardine_tail(archive.tail_modifications), [])
+        self.assertGreaterEqual(len(archive.textures), 1)
+        self.assertTrue(all(data.startswith(b"\x89PNG")
+                            for data in archive.textures.values()))
+        self.assertEqual(card.to_bytes(), original)
+        self.assertEqual(card.validate()[0], [])
+
+    def test_sardine_archive_edit_round_trip(self):
+        if not os.path.isfile(SARDINE_CARD):
+            self.skipTest("SardineHead test card is not available")
+        card = CharacterCard.load(SARDINE_CARD)
+        with open(SARDINE_CARD, "rb") as handle:
+            original = handle.read()
+        archive = card.sardine_archives()[0]
+        head = json.loads(json.dumps(archive.head_modifications))
+        head["_editor_test"] = {"IntValues": {"Test": 1}}
+        target = next(
+            entry.name for entry in archive.entries
+            if entry.name.endswith("SardineHead/modifications.json")
+        )
+        new_zip = rebuild_zip_archive(
+            archive.data,
+            {target: json.dumps(head).encode("utf-8")},
+        )
+        card.replace_sardine_archive(archive, new_zip)
+        self.assertNotEqual(card.to_bytes(), original)
+        fd, path = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        try:
+            with open(path, "wb") as handle:
+                handle.write(card.to_bytes())
+            edited = CharacterCard.load(path)
+            edited_archive = edited.sardine_archives()[0]
+            self.assertEqual(
+                edited_archive.head_modifications["_editor_test"],
+                {"IntValues": {"Test": 1}},
+            )
+            self.assertEqual(edited.validate()[0], [])
+        finally:
+            os.unlink(path)
+
+    def test_sardine_json_validation(self):
+        valid_head = {
+            "Face": {
+                "cf_O_face": {
+                    "IntValues": {"A": "1"},
+                    "FloatValues": {"B": "0.5"},
+                    "RangeValues": {},
+                    "ColorValues": {"C": {"x": "1", "y": "0.5", "z": "0", "w": "1"}},
+                    "VectorValues": {},
+                    "TextureHashes": {"T": "ABC"},
+                }
+            }
+        }
+        self.assertEqual(validate_sardine_head(valid_head), [])
+        invalid_head = {"Face": {"m": {"IntValues": {"A": "not-int"}}}}
+        self.assertTrue(validate_sardine_head(invalid_head))
+        self.assertEqual(
+            validate_sardine_tail({"Face": {"Eyes": {"0": {"Highlights": {}}}}}),
+            [],
+        )
+        self.assertTrue(validate_sardine_tail({"Face": {"PkgId": 1}}))
+
+    def test_card_save_backup_and_tmp_cleanup(self):
+        if not os.path.isfile(SARDINE_CARD):
+            self.skipTest("SardineHead test card is not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "card.png")
+            with open(SARDINE_CARD, "rb") as handle:
+                data = handle.read()
+            with open(path, "wb") as handle:
+                handle.write(data)
+            card = CharacterCard.load(path)
+            card.save(path)
+            self.assertFalse(os.path.exists(path + ".tmp"))
+            card.save(path)
+            self.assertFalse(os.path.exists(path + ".tmp"))
+            self.assertTrue(glob.glob(path + ".*.bak"))
+            with patch("svs_save.os.replace", side_effect=OSError("test")):
+                with self.assertRaises(OSError):
+                    card.save(path)
+            self.assertFalse(os.path.exists(path + ".tmp"))
 
     def test_character_card_rejects_non_card_file(self):
         with self.assertRaises(SaveError):

@@ -1,18 +1,23 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
 import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
     from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QFileDialog
     from svs_save_gui import (
-        AllTraitsDialog, FavorabilityDialog, RecordDialog, SaveEditorApp, UI_FILE,
+        AllTraitsDialog, FavorabilityDialog, RecordDialog, SardineDataDialog,
+        SaveEditorApp, UI_FILE,
     )
     from svs_save import CharacterCard, WorldSave
 
@@ -309,6 +314,93 @@ class QtSmokeTests(unittest.TestCase):
                 self.assertEqual(controller.game_path_edit.text(), str(root))
             finally:
                 controller.window.close()
+
+    def test_sardine_data_dialog(self):
+        from tests.test_svs_save import SARDINE_CARD
+        if not os.path.isfile(SARDINE_CARD):
+            self.skipTest("SardineHead test card is not available")
+        controller = SaveEditorApp(UI_FILE)
+        try:
+            controller.load_card(SARDINE_CARD)
+            self.assertTrue(controller.sardine_card_button.isEnabled())
+            dialog = SardineDataDialog(controller.window, controller.card)
+            try:
+                self.assertEqual(len(dialog.archives), 1)
+                self.assertGreaterEqual(len(dialog.textures), 1)
+                self.assertIsNotNone(dialog.archives[0].head_modifications)
+                self.assertIsNotNone(dialog.archives[0].tail_modifications)
+            finally:
+                dialog.close()
+        finally:
+            controller.window.close()
+
+    def test_sardine_data_editing(self):
+        from tests.test_svs_save import SARDINE_CARD
+        if not os.path.isfile(SARDINE_CARD):
+            self.skipTest("SardineHead test card is not available")
+        controller = SaveEditorApp(UI_FILE)
+        try:
+            controller.load_card(SARDINE_CARD)
+            working = CharacterCard(
+                path=controller.card.path,
+                binary=controller.card.to_bytes(),
+            )
+            dialog = SardineDataDialog(controller.window, working)
+            try:
+                head = json.loads(dialog.head_view.toPlainText())
+                head["_editor_test"] = {"IntValues": {"Test": 1}}
+                dialog.head_view.setPlainText(json.dumps(head))
+                dialog.apply_changes()
+                self.assertTrue(dialog.modified)
+                edited = working.sardine_archives()[0].head_modifications
+                self.assertEqual(
+                    edited["_editor_test"], {"IntValues": {"Test": 1}}
+                )
+                self.assertEqual(working.validate()[0], [])
+            finally:
+                dialog.close()
+        finally:
+            controller.window.close()
+
+    def test_sardine_texture_replacement(self):
+        from tests.test_svs_save import SARDINE_CARD
+        if not os.path.isfile(SARDINE_CARD):
+            self.skipTest("SardineHead test card is not available")
+        controller = SaveEditorApp(UI_FILE)
+        try:
+            controller.load_card(SARDINE_CARD)
+            working = CharacterCard(
+                path=controller.card.path,
+                binary=controller.card.to_bytes(),
+            )
+            dialog = SardineDataDialog(controller.window, working)
+            png = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+                "AAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+            )
+            fd, path = tempfile.mkstemp(suffix=".png")
+            os.close(fd)
+            with open(path, "wb") as handle:
+                handle.write(png)
+            try:
+                with patch.object(
+                    QFileDialog, "getOpenFileName",
+                    return_value=(path, "PNG image (*.png)"),
+                ):
+                    dialog.texture_list.setCurrentRow(0)
+                    dialog.replace_texture()
+                dialog.apply_changes()
+                self.assertTrue(dialog.modified)
+                archive = working.sardine_archives()[0]
+                new_hash = hashlib.sha256(png).hexdigest().upper()
+                self.assertTrue(any(
+                    name.endswith(new_hash) for name in archive.textures
+                ))
+            finally:
+                os.unlink(path)
+                dialog.close()
+        finally:
+            controller.window.close()
 
     def test_card_folder_browser(self):
         import glob
