@@ -24,7 +24,15 @@ from pathlib import Path
 from typing import Sequence
 
 from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QBrush, QColor, QIcon, QKeySequence, QPixmap
+from PySide6.QtGui import (
+    QAction,
+    QBrush,
+    QColor,
+    QIcon,
+    QKeySequence,
+    QPalette,
+    QPixmap,
+)
 from PySide6.QtUiTools import QUiLoader
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -93,9 +101,42 @@ from svs_save import (
 )
 
 APP_TITLE = "SVS Save Editor — Summer Vacation Scramble"
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.8.1"
 UNDO_LIMIT = 10
 _MISSING = object()
+
+PREFER_SYSTEM_THEME_KEY = "prefer_system_theme"
+_WINDOWS_DEFAULT_STYLE: str | None = None
+
+
+def _prefer_system_theme(settings: QSettings) -> bool:
+    value = str(settings.value(PREFER_SYSTEM_THEME_KEY, "true")).lower()
+    return value in ("1", "true", "yes", "on")
+
+
+def _is_dark_palette(widget) -> bool:
+    return widget.palette().color(QPalette.Window).lightness() < 128
+
+
+def apply_color_theme(app: QApplication, prefer_system: bool) -> None:
+    """Follow the Windows light/dark setting, or force the light theme.
+
+    The native windowsvista style ignores Qt's color scheme, so the windows11
+    style is used while following the system.  It ships with Qt and needs no
+    palette or stylesheet overrides.
+    """
+    if sys.platform != "win32":
+        return
+    global _WINDOWS_DEFAULT_STYLE
+    if _WINDOWS_DEFAULT_STYLE is None:
+        _WINDOWS_DEFAULT_STYLE = app.style().name()
+    target = "windows11" if prefer_system else _WINDOWS_DEFAULT_STYLE
+    if app.style().name() != target:
+        app.setStyle(target)
+    app.styleHints().setColorScheme(
+        Qt.ColorScheme.Unknown if prefer_system else Qt.ColorScheme.Light
+    )
+
 
 PAIR_FIELD_LABELS = {
     "continueDayH": "Continued H days",
@@ -547,11 +588,23 @@ class FavorabilityEditor(QWidget):
         item.setText(str(total) if entry["enabled"] else "-")
         if entry["enabled"]:
             if total > FAVOR_MAX_TOTAL:
-                item.setForeground(QBrush(QColor("#b00020")))
+                item.setForeground(
+                    QBrush(
+                        QColor(
+                            "#ff7b72" if _is_dark_palette(self) else "#b00020"
+                        )
+                    )
+                )
             else:
                 item.setForeground(QBrush())
         else:
-            item.setForeground(QBrush(QColor("#777777")))
+            item.setForeground(
+                QBrush(
+                    self.palette().color(
+                        QPalette.Disabled, QPalette.WindowText
+                    )
+                )
+            )
 
     def apply_preset(self):
         counts = self.preset.currentData()
@@ -2080,6 +2133,7 @@ class SaveEditorApp:
         self._loading_card_list = False
 
         self.editor_settings = QSettings("SVS_SaveEditor", "SVS_SaveEditor")
+        self.prefer_system_theme = _prefer_system_theme(self.editor_settings)
         self.mod_support = str(self.editor_settings.value("mod_support", "false")).lower() in (
             "1", "true", "yes", "on"
         )
@@ -2430,6 +2484,19 @@ class SaveEditorApp:
         settings_layout = QVBoxLayout(self.settings_tab)
         settings_layout.setContentsMargins(12, 12, 12, 12)
         settings_layout.setSpacing(8)
+        if sys.platform == "win32":
+            appearance_group = QGroupBox("Appearance")
+            appearance_layout = QVBoxLayout(appearance_group)
+            self.prefer_system_theme_check = QCheckBox(
+                "Prefer system color theme"
+            )
+            self.prefer_system_theme_check.setChecked(self.prefer_system_theme)
+            self.prefer_system_theme_check.setToolTip(
+                "Follow the Windows light or dark setting.  Turn off to always "
+                "use the light theme."
+            )
+            appearance_layout.addWidget(self.prefer_system_theme_check)
+            settings_layout.addWidget(appearance_group)
         game_group = QGroupBox("Game folder")
         game_layout = QVBoxLayout(game_group)
         game_row = QHBoxLayout()
@@ -3999,6 +4066,10 @@ class SaveEditorApp:
         self.char_clothes_button.clicked.connect(self.show_character_clothes)
         self.clothes_card_button.clicked.connect(self.show_card_clothes)
         self.mod_support_check.toggled.connect(self._toggle_mod_support)
+        if sys.platform == "win32":
+            self.prefer_system_theme_check.toggled.connect(
+                self._toggle_system_theme
+            )
         self.add_custom_button.clicked.connect(self._add_custom_entry)
         self.remove_custom_button.clicked.connect(self._remove_custom_entry)
         self.export_entries_button.clicked.connect(self.export_custom_entries)
@@ -4356,6 +4427,16 @@ class SaveEditorApp:
             self.refresh_character_selector()
         if self.card is not None:
             self._rebuild_card_tab(self.card)
+
+    def _toggle_system_theme(self, checked: bool):
+        self.prefer_system_theme = bool(checked)
+        self.editor_settings.setValue(
+            PREFER_SYSTEM_THEME_KEY, "true" if checked else "false"
+        )
+        self.editor_settings.sync()
+        app = QApplication.instance()
+        if app is not None:
+            apply_color_theme(app, self.prefer_system_theme)
 
     def _toggle_mod_entry(self, key: str, checked: bool):
         self.enabled_mods[key] = bool(checked)
@@ -5639,7 +5720,11 @@ class SaveEditorApp:
                 continue
             text = " ".join(item.text(i) for i in range(3)).casefold()
             if query in text:
-                brush = QBrush(QColor("#fff2b2"))
+                brush = QBrush(
+                    QColor(
+                        "#5c4d00" if _is_dark_palette(self.tree) else "#fff2b2"
+                    )
+                )
                 item.setBackground(0, brush)
                 item.setBackground(1, brush)
                 item.setBackground(2, brush)
@@ -5965,6 +6050,9 @@ def main(argv: list[str] | None = None) -> int:
 
     app = QApplication(sys.argv[:1])
     app.setApplicationName("SVS Save Editor")
+    apply_color_theme(
+        app, _prefer_system_theme(QSettings("SVS_SaveEditor", "SVS_SaveEditor"))
+    )
     if ICON_FILE.is_file():
         app.setWindowIcon(QIcon(str(ICON_FILE)))
     controller = SaveEditorApp(UI_FILE, args.save)

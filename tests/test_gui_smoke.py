@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,6 +58,58 @@ class QtSmokeTests(unittest.TestCase):
                              "Ctrl+Shift+Return")
         finally:
             controller.window.close()
+
+    def test_system_theme_setting(self):
+        from PySide6.QtCore import QSettings
+        from PySide6.QtGui import QColor, QPalette
+        from PySide6.QtWidgets import QWidget
+        from svs_save_gui import (
+            PREFER_SYSTEM_THEME_KEY,
+            _is_dark_palette,
+            _prefer_system_theme,
+        )
+
+        with tempfile.TemporaryDirectory() as folder:
+            settings = QSettings(
+                os.path.join(folder, "test.ini"), QSettings.IniFormat
+            )
+            self.assertTrue(_prefer_system_theme(settings))
+            settings.setValue(PREFER_SYSTEM_THEME_KEY, "false")
+            self.assertFalse(_prefer_system_theme(settings))
+            settings.setValue(PREFER_SYSTEM_THEME_KEY, "true")
+            self.assertTrue(_prefer_system_theme(settings))
+
+        widget = QWidget()
+        palette = widget.palette()
+        palette.setColor(QPalette.Window, QColor("#1e1e1e"))
+        widget.setPalette(palette)
+        self.assertTrue(_is_dark_palette(widget))
+        palette.setColor(QPalette.Window, QColor("#f5f5f5"))
+        widget.setPalette(palette)
+        self.assertFalse(_is_dark_palette(widget))
+
+    def test_system_theme_toggle_is_windows_only(self):
+        controller = SaveEditorApp(UI_FILE)
+        try:
+            if sys.platform == "win32":
+                self.assertTrue(
+                    hasattr(controller, "prefer_system_theme_check")
+                )
+            else:
+                self.assertFalse(
+                    hasattr(controller, "prefer_system_theme_check")
+                )
+        finally:
+            controller.window.close()
+
+    def test_apply_color_theme_ignores_non_windows(self):
+        if sys.platform == "win32":
+            self.skipTest("Windows applies the real theme switch")
+        from svs_save_gui import apply_color_theme
+
+        before = self.app.style().name()
+        apply_color_theme(self.app, True)
+        self.assertEqual(self.app.style().name(), before)
 
     def test_open_and_show_world(self):
         from tests.test_svs_save import GAME_SAVE_DIR
